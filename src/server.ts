@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFile, mkdir, rename, unlink, access } from 'node:fs/promises';
-import { join, resolve, relative, isAbsolute, extname } from 'node:path';
+import { readFile, mkdir, rename, unlink, access, stat, utimes } from 'node:fs/promises';
+import { basename, join, resolve, relative, isAbsolute, extname } from 'node:path';
 import {
   DEFAULT_DATA_URLS,
   loadDetector,
@@ -62,15 +62,14 @@ export async function startServer(input: Options = {}) {
   const tickets = new Map<string, SampleTicket>();
   const listeners = new Map<string, Set<(job: Job) => void>>();
   const cachePath = join(opt.dataDir, 'reference.bin');
-  const localSource = opt.bankSource && !/^https?:\/\//i.test(opt.bankSource);
+  const localSource = Boolean(opt.bankSource && !/^https?:\/\//i.test(opt.bankSource));
   const sources =
     opt.bankSource && !localSource ? [opt.bankSource.replace(/\/+$/, '') + '/'] : DEFAULT_DATA_URLS;
-  let detector: Detector | undefined,
-    bankError = '',
-    loading: Promise<Detector | undefined> | undefined;
-  let bankCheck: Promise<void> | undefined,
-    nextBankCheckAt = 0,
-    bankUpdate: BankUpdate = { state: 'idle' };
+  let detector: Detector | undefined;
+  let bankCheck: Promise<void> | undefined;
+  let nextBankCheckAt = 0;
+  let bankUpdate: BankUpdate = { state: 'idle' };
+  let loadedVersion: string | undefined;
   let models: Model[] = [],
     accounts: Account[] = [],
     catalogError = '';
@@ -84,99 +83,90 @@ export async function startServer(input: Options = {}) {
     emit(job);
     await store.save(job);
   };
-  async function ensureDetector(mode: 'cached' | 'load' | 'refresh' = 'load', remote?: RemoteBank) {
-    if (opt.demo) return undefined;
-    if (detector && mode !== 'refresh') return detector;
-    if (loading) {
-      if (mode !== 'refresh') return loading;
-      await loading;
-      return ensureDetector(mode, remote);
-    }
-    loading = (async () => {
-      try {
-        await mkdir(opt.dataDir, { recursive: true, mode: 0o700 });
-        const cache =
-          mode === 'refresh' && !localSource
-            ? join(opt.dataDir, `reference-refresh-${uuid()}.bin`)
-            : cachePath;
-        try {
-          // With no remote sources the SDK only reads and validates its cache.
-          const source = localSource
-            ? opt.bankSource
-            : mode === 'cached'
-              ? []
-              : remote?.source || sources;
-          const next = await loadDetector({
-            source,
-            cache,
-            ttl: Infinity,
-          });
-          if (remote) await verifyBankDownload(cache, remote, next.builtAt);
-          const manifest = localSource
-            ? undefined
-            : await readBankManifest(cache).catch(() => undefined);
-          if (closed) throw new Error('Plugin service stopped');
-          if (cache !== cachePath) await rename(cache, cachePath);
-          detector = next;
-          modelCount = manifest?.modelCount;
-        } finally {
-          if (cache !== cachePath) await unlink(cache).catch(() => {});
-        }
-        bankError = '';
-        return detector;
-      } catch (e) {
-        if (mode !== 'cached') bankError = gateway.redact(e);
-        return undefined;
-      } finally {
-        loading = undefined;
+  // Only checkBankUpdate writes the snapshot. Running jobs keep their own detector.
+  async function loadBank(mode: 'cached' | 'download', remote?: RemoteBank) {
+    const temporary = mode === 'download' && !localSource;
+    const cache = temporary ? join(opt.dataDir, `reference-refresh-${uuid()}.bin`) : cachePath;
+    try {
+      const source = localSource ? opt.bankSource : temporary ? remote?.source || sources : [];
+      const next = await loadDetector({ source, cache, ttl: Infinity });
+      const manifest = localSource
+        ? undefined
+        : temporary
+          ? await verifyBankDownload(cache, next.builtAt, remote)
+          : await readBankManifest(cache);
+      if (closed) throw new Error('Plugin service stopped');
+      if (temporary) {
+        if (detector && Date.parse(next.builtAt) < Date.parse(detector.builtAt))
+          throw new Error('Source has an older reference snapshot');
+        await rename(cache, cachePath);
       }
-    })();
-    return loading;
+      detector = next;
+      loadedVersion = manifest?.version;
+      modelCount = manifest?.modelCount;
+    } finally {
+      if (temporary) await unlink(cache).catch(() => {});
+    }
   }
   async function refreshBank(): Promise<'current' | 'updated'> {
-    await ensureDetector('cached');
-    const cached = detector && (await readBankManifest(cachePath).catch(() => undefined));
     const failures: string[] = [];
     for (const source of sources) {
+      if (closed) throw new Error('Plugin service stopped');
       try {
-        if (closed) throw new Error('Plugin service stopped');
         const remote = await probeReferenceSource(source);
         if (closed) throw new Error('Plugin service stopped');
-        if (remote.version === cached?.version) return 'current';
+        if (detector && remote.version === loadedVersion) {
+          const now = new Date();
+          await utimes(cachePath, now, now).catch(() => {});
+          return 'current';
+        }
         if (detector && Date.parse(remote.builtAt) < Date.parse(detector.builtAt))
           throw new Error('Source has an older reference snapshot');
-        if (await ensureDetector('refresh', remote)) return 'updated';
-        throw new Error(bankError || 'Reference data update failed');
+        await loadBank('download', remote);
+        return 'updated';
       } catch (error) {
         failures.push(`${source} (${errorText(error)})`);
       }
     }
     throw new Error(`Could not update reference data from ${failures.join(', ')}`);
   }
-  async function checkBankUpdate(force = false, download = false) {
+  // The page, manual actions and a run arriving during a check share one download.
+  async function checkBankUpdate(mode: 'auto' | 'run' | 'force' | 'download') {
     if (opt.demo) return;
     if (bankCheck) return bankCheck;
-    if (!force && Date.now() < nextBankCheckAt) return;
+    const force = mode === 'force' || mode === 'download';
+    if (!force && (detector || mode === 'auto') && Date.now() < nextBankCheckAt) return;
     bankCheck = (async () => {
-      try {
-        if (localSource || download) {
-          if (!(await ensureDetector(force ? 'refresh' : 'load')))
-            throw new Error(bankError || 'Reference data is unavailable');
-          bankUpdate = { state: localSource ? 'local' : 'updated' };
+      await mkdir(opt.dataDir, { recursive: true, mode: 0o700 });
+      if (localSource) {
+        if (!detector || force) await loadBank('download');
+        bankUpdate = { state: 'local' };
+      } else {
+        if (!detector) {
+          await loadBank('cached').catch(() => {});
+          // Persist successful checks across restarts without reading the whole file again.
+          if (detector && !force) {
+            const checked = await stat(cachePath).catch(() => undefined);
+            if (checked && checked.mtimeMs <= Date.now()) {
+              nextBankCheckAt = checked.mtimeMs + BANK_CHECK_INTERVAL_MS;
+              if (Date.now() < nextBankCheckAt) return;
+            }
+          }
+        }
+        if (mode === 'download') {
+          await loadBank('download');
+          bankUpdate = { state: 'updated' };
         } else bankUpdate = { state: await refreshBank() };
-        bankError = '';
-        nextBankCheckAt = Date.now() + BANK_CHECK_INTERVAL_MS;
-      } catch (error) {
-        bankError = '';
-        bankUpdate = {
-          state: 'failed',
-          error: gateway.redact(error),
-        };
-        nextBankCheckAt = Date.now() + BANK_RETRY_INTERVAL_MS;
-      } finally {
-        bankCheck = undefined;
       }
-    })();
+      nextBankCheckAt = Date.now() + BANK_CHECK_INTERVAL_MS;
+    })()
+      .catch((error) => {
+        bankUpdate = { state: 'failed', error: gateway.redact(error) };
+        nextBankCheckAt = Date.now() + BANK_RETRY_INTERVAL_MS;
+      })
+      .finally(() => {
+        bankCheck = undefined;
+      });
     return bankCheck;
   }
   function bankInfo() {
@@ -453,7 +443,7 @@ export async function startServer(input: Options = {}) {
         job.state = controller.signal.aborted ? 'cancelled' : 'completed';
         job.finishedAt = new Date().toISOString();
       } else {
-        if (!engine) throw new Error(bankError || 'Reference data is not loaded.');
+        if (!engine) throw new Error('Reference data is not loaded.');
         await runJob(job, {
           detector: engine,
           signal: controller.signal,
@@ -512,7 +502,8 @@ export async function startServer(input: Options = {}) {
     }
   }
   const uiDir =
-    opt.uiDir || resolve(import.meta.dir, import.meta.dir.endsWith('/src') ? '../dist/ui' : 'ui');
+    opt.uiDir ||
+    resolve(import.meta.dir, basename(import.meta.dir) === 'src' ? '../dist/ui' : 'ui');
   let server: ReturnType<typeof Bun.serve>;
   let initialized = Promise.resolve();
   try {
@@ -562,13 +553,13 @@ export async function startServer(input: Options = {}) {
                 bank: bankInfo(),
                 bankStatus: await bankStatus(),
                 bankUpdate,
-                localBank: Boolean(localSource),
+                localBank: localSource,
+                autoCheckBank: opt.autoCheckBank,
                 gateway: {
                   url: opt.gateway,
                   reachable: opt.demo || !catalogError,
                   ...(catalogError ? { error: catalogError } : {}),
                 },
-                ...(bankError ? { bankError } : {}),
               });
             } else if (path === '/api/models' && req.method === 'GET')
               response = json(await catalog());
@@ -596,17 +587,13 @@ export async function startServer(input: Options = {}) {
                 // Reject malformed targets before allowing any reference download.
                 const job = createJob(config, models, '', accounts);
                 if (Object.keys(headers).length) job.config.headerNames = Object.keys(headers);
-                let engine = await ensureDetector('cached');
-                if (!opt.demo && !engine) {
-                  await checkBankUpdate(true);
-                  engine = detector;
-                }
+                await checkBankUpdate('run');
+                const engine = detector;
                 if (closed) return json({ error: 'Plugin service stopped' }, 503, cors);
                 if (!opt.demo && !engine)
                   return json(
                     {
                       error:
-                        bankError ||
                         (bankUpdate.state === 'failed' && bankUpdate.error) ||
                         'Reference data unavailable',
                     },
@@ -626,25 +613,23 @@ export async function startServer(input: Options = {}) {
               } finally {
                 creatingJob = false;
               }
-            } else if (path === '/api/bank/check' && req.method === 'POST') {
-              await checkBankUpdate(url.searchParams.get('force') === '1');
-              response = json({
-                bank: bankInfo(),
-                bankStatus: await bankStatus(),
-                bankUpdate,
-                checkAgainInMs:
-                  opt.demo || localSource ? null : Math.max(0, nextBankCheckAt - Date.now()),
-              });
             } else if (
-              (path === '/api/bank/download' || path === '/api/reload-data') &&
-              req.method === 'POST'
+              req.method === 'POST' &&
+              ['/api/bank/check', '/api/bank/download', '/api/reload-data'].includes(path)
             ) {
-              await checkBankUpdate(true, true);
-              const error = bankUpdate.state === 'failed' ? bankUpdate.error : undefined;
+              const download = path !== '/api/bank/check';
+              const force = url.searchParams.get('force') === '1';
+              await checkBankUpdate(download ? 'download' : force ? 'force' : 'auto');
+              // Existing download clients expect HTTP 503 with an error on failure.
+              const error =
+                download && bankUpdate.state === 'failed' ? bankUpdate.error : undefined;
               response = json(
                 {
                   bank: bankInfo(),
                   bankStatus: await bankStatus(),
+                  bankUpdate,
+                  checkAgainInMs:
+                    opt.demo || localSource ? null : Math.max(0, nextBankCheckAt - Date.now()),
                   error,
                 },
                 error ? 503 : 200,
@@ -767,6 +752,8 @@ export async function startServer(input: Options = {}) {
               () =>
                 '<!doctype html><title>Build required</title><p>Run bun run build to create the Fingerprint interface.</p>',
             );
+            if (url.searchParams.get('wall') === '1')
+              html = html.replace('<html ', '<html data-magpie-wall ');
             const boot = JSON.stringify({
               token,
               initialProvider: url.searchParams.get('provider') || '',

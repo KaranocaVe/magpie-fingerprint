@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Gateway, accountHeader, decodeHeaderValue } from '../src/gateway';
@@ -134,6 +134,7 @@ test('X-Magpie-Model and X-Magpie-Provider decode raw UTF-8 wire bytes without f
     await mkdir(join(dir, 'ui'));
     await writeFile(join(dir, 'ui/index.html'), '<head></head>');
     await writeFile(join(dir, 'reference.bin'), cacheFixture());
+    await utimes(join(dir, 'reference.bin'), new Date(), new Date());
     service = await startServer({
       port: 0,
       dataDir: dir,

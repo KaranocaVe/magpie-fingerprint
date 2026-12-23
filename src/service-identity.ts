@@ -91,6 +91,7 @@ export function serviceIdentity(input: Options = {}) {
     dataDir: resolve(opt.dataDir),
     bankSource: opt.bankSource || null,
     demo: opt.demo,
+    autoCheckBank: opt.autoCheckBank,
     uiDir: opt.uiDir ? resolve(opt.uiDir) : null,
   };
   return {

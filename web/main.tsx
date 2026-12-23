@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowClockwise,
@@ -11,7 +11,6 @@ import {
   ClockCounterClockwise,
   DownloadSimple,
   GithubLogo,
-  Lightning,
   List,
   MagnifyingGlass,
   Moon,
@@ -22,15 +21,7 @@ import {
   Trash,
   WarningCircle,
 } from '@phosphor-icons/react';
-import type {
-  BankCheckResponse,
-  Bootstrap,
-  Job,
-  Model,
-  RunRequest,
-  Target,
-  TargetResult,
-} from '../src/types';
+import type { BankCheckResponse, Bootstrap, Job, RunRequest, TargetResult } from '../src/types';
 import { parseRequestHeaders } from '../src/request-headers';
 import { headerPresets, presetHeaderText } from '../src/header-presets';
 import { embedded, subscribeTheme } from './magpie';
@@ -44,19 +35,36 @@ declare global {
     __FINGERPRINT__?: { token?: string; initialProvider?: string; theme?: string; lang?: string };
   }
 }
-const apiUrl = (path: string) => new URL(path.replace(/^\//, ''), document.baseURI).toString();
-const token = () => window.__FINGERPRINT__?.token;
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
+const apiUrl = (path: string) => new URL(path, document.baseURI).toString();
+// Storage is unavailable in a sandboxed frame. A new page must accept its token
+// at least once before a second service restart can trigger another reload.
+let tokenAccepted = false;
+let reloading = false;
+async function request(path: string, init?: RequestInit) {
   const headers = new Headers(init?.headers);
-  if (token()) headers.set('Authorization', `Bearer ${token()}`);
+  const token = window.__FINGERPRINT__?.token;
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   if (init?.body) headers.set('content-type', 'application/json');
-  const r = await fetch(apiUrl(path), { ...init, headers });
-  if (r.status === 401) location.reload();
-  if (!r.ok) {
-    const data = await r.json().catch(() => null);
-    throw new Error(data?.error || `${r.status} ${r.statusText}`);
+  const response = await fetch(apiUrl(path), { ...init, headers });
+  if (response.status === 401) {
+    const url = new URL(location.href);
+    if (!reloading && (tokenAccepted || !url.searchParams.has('reauth'))) {
+      url.searchParams.set('reauth', String(Date.now()));
+      reloading = true;
+      location.replace(url.href);
+    }
+    if (reloading) return new Promise<Response>(() => {});
   }
-  return r.json();
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error || `${response.status} ${response.statusText}`);
+  }
+  tokenAccepted = true;
+  return response;
+}
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await request(path, init)).json();
 }
 type Text = {
   locale: Locale;
@@ -72,7 +80,6 @@ type Text = {
   selected: string;
   noModels: string;
   provider: string;
-  model: string;
   account: string;
   protocol: string;
   effort: string;
@@ -109,7 +116,6 @@ const zh: Text = {
   selected: '已选择',
   noModels: '暂无可用模型',
   provider: '提供商',
-  model: '模型',
   account: '账号',
   protocol: '协议',
   effort: '推理强度',
@@ -146,7 +152,6 @@ const zhHant: Text = {
   selected: '已選擇',
   noModels: '暫無可用模型',
   provider: '提供者',
-  model: '模型',
   account: '帳號',
   protocol: '協定',
   effort: '推理強度',
@@ -183,7 +188,6 @@ const en: Text = {
   selected: 'selected',
   noModels: 'No models available',
   provider: 'Provider',
-  model: 'Model',
   account: 'Account',
   protocol: 'Protocol',
   effort: 'Reasoning effort',
@@ -245,15 +249,11 @@ function App() {
   });
   const t = lang === 'en' ? en : lang === 'zh-Hant' ? zhHant : zh;
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
+    let value = window.__FINGERPRINT__?.theme;
     try {
-      return (
-        (!embedded && (localStorage.getItem('fp-theme') as any)) ||
-        window.__FINGERPRINT__?.theme ||
-        'system'
-      );
-    } catch {
-      return (window.__FINGERPRINT__?.theme as 'light' | 'dark') || 'system';
-    }
+      if (!embedded) value = localStorage.getItem('fp-theme') || value;
+    } catch {}
+    return value === 'light' || value === 'dark' ? value : 'system';
   });
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [error, setError] = useState('');
@@ -261,7 +261,7 @@ function App() {
   const [job, setJob] = useState<Job | null>(null);
   const [history, setHistory] = useState<Job[]>([]);
   const [query, setQuery] = useState('');
-  const [provider, setProvider] = useState('all');
+  const [provider, setProvider] = useState(() => window.__FINGERPRINT__?.initialProvider || 'all');
   const [selected, setSelected] = useState<string[]>([]);
   const [account, setAccount] = useState('');
   const [headerText, setHeaderText] = useState('');
@@ -274,19 +274,33 @@ function App() {
       return { headers: {}, error: error instanceof Error ? error.message : String(error) };
     }
   }, [headerText]);
-  const [config, setConfig] = useState({
+  const [config, setConfig] = useState<{
+    api: RunRequest['api'];
+    serviceTier: RunRequest['serviceTier'];
+    effort: string;
+    strict: boolean;
+    targetParallel: string;
+    sampleParallel: string;
+    deadlineSeconds: string;
+  }>({
     api: 'auto',
     effort: '',
     serviceTier: 'default',
     strict: false,
-    targetParallel: 2,
-    sampleParallel: 3,
-    deadlineSeconds: 300,
-  } as any);
+    targetParallel: '2',
+    sampleParallel: '3',
+    deadlineSeconds: '300',
+  });
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [checkingBank, setCheckingBank] = useState(false);
+  const [checkedBank, setCheckedBank] = useState(false);
+  useEffect(() => {
+    if (!checkedBank) return;
+    const timer = window.setTimeout(() => setCheckedBank(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [checkedBank]);
   const bankCheckInFlight = useRef(false);
   const bankCheckTimer = useRef<number>(undefined);
   const pageMounted = useRef(false);
@@ -335,19 +349,30 @@ function App() {
       }),
     [],
   );
-  const checkBank = async (force = false) => {
+  const downloadLabel = localize(
+    t,
+    '重新下载参考库',
+    '重新下載參考庫',
+    'Download reference data again',
+  );
+  const checkBank = async (
+    mode: 'auto' | 'check' | 'download' = 'auto',
+    schedule = boot?.autoCheckBank,
+  ) => {
     if (!pageMounted.current || bankCheckInFlight.current) return;
     window.clearTimeout(bankCheckTimer.current);
     bankCheckInFlight.current = true;
+    setCheckedBank(false);
     setCheckingBank(true);
     let checkAgainInMs: number | null = 15 * 60 * 1000;
     try {
-      const result = await api<BankCheckResponse>(`api/bank/check${force ? '?force=1' : ''}`, {
-        method: 'POST',
-      });
+      const endpoint =
+        mode === 'download' ? 'download' : mode === 'check' ? 'check?force=1' : 'check';
+      const result = await api<BankCheckResponse>(`api/bank/${endpoint}`, { method: 'POST' });
       const { checkAgainInMs: delay, ...bank } = result;
       checkAgainInMs = delay;
-      setBoot((current) => current && { ...current, ...bank, bankError: undefined });
+      if (mode !== 'auto' && bank.bankUpdate.state !== 'failed') setCheckedBank(true);
+      setBoot((current) => current && { ...current, ...bank });
     } catch (e) {
       setBoot(
         (current) =>
@@ -359,8 +384,11 @@ function App() {
     } finally {
       bankCheckInFlight.current = false;
       setCheckingBank(false);
-      if (pageMounted.current && checkAgainInMs !== null)
-        bankCheckTimer.current = window.setTimeout(() => void checkBank(), checkAgainInMs + 100);
+      if (pageMounted.current && schedule && checkAgainInMs !== null)
+        bankCheckTimer.current = window.setTimeout(
+          () => void checkBank('auto', true),
+          checkAgainInMs + 100,
+        );
     }
   };
   const load = async () => {
@@ -370,10 +398,13 @@ function App() {
       setBoot(b);
       setHistory(b.jobs || []);
       setJob((current) => current || b.jobs.find((j) => !terminal(j.state)) || null);
-      if (window.__FINGERPRINT__?.initialProvider)
-        setProvider(window.__FINGERPRINT__.initialProvider);
+      if (b.gateway.reachable) {
+        const ids = new Set(b.models.map((m) => m.id));
+        setSelected((selection) => selection.filter((id) => ids.has(id)));
+        setProvider((current) => (b.models.some((m) => m.provider === current) ? current : 'all'));
+      }
       setError(b.gateway.error || '');
-      if (!b.demo) void checkBank();
+      if (!b.demo && (b.autoCheckBank || b.localBank)) void checkBank('auto', b.autoCheckBank);
     } catch (e) {
       setError(String(e));
     }
@@ -394,13 +425,8 @@ function App() {
       let done = false;
       while (!controller.signal.aborted && !done) {
         try {
-          const response = await fetch(apiUrl(`api/jobs/${id}/events`), {
-            headers: { Authorization: `Bearer ${token()}` },
-            signal: controller.signal,
-          });
-          if (response.status === 401) location.reload();
-          if (!response.ok || !response.body)
-            throw new Error(`Progress connection: HTTP ${response.status}`);
+          const response = await request(`api/jobs/${id}/events`, { signal: controller.signal });
+          if (!response.body) throw new Error('Empty progress stream');
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
@@ -439,12 +465,21 @@ function App() {
     () => ['all', ...Array.from(new Set(models.map((m) => m.provider)))],
     [models],
   );
-  const filtered = models.filter(
-    (m) =>
-      (provider === 'all' || m.provider === provider) &&
-      `${m.name} ${m.id}`.toLowerCase().includes(query.toLowerCase()),
+  const search = query.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          (provider === 'all' || m.provider === provider) &&
+          `${m.name} ${m.id}`.toLowerCase().includes(search),
+      ),
+    [models, search, provider],
   );
-  const selectedModels = models.filter((m) => selected.includes(m.id));
+  const selectedIds = useMemo(() => new Set(selected), [selected]);
+  const selectedModels = useMemo(
+    () => models.filter((m) => selectedIds.has(m.id)),
+    [models, selectedIds],
+  );
   const effortChoices =
     selectedModels[0]?.efforts.filter((effort) =>
       selectedModels.every((model) => model.efforts.includes(effort)),
@@ -455,9 +490,10 @@ function App() {
     setSelected((s) =>
       s.includes(id) ? s.filter((x) => x !== id) : s.length < 24 ? [...s, id] : s,
     );
-  const setField = (k: string, v: any) => setConfig((c: any) => ({ ...c, [k]: v }));
+  const setField = <K extends keyof typeof config>(key: K, value: (typeof config)[K]) =>
+    setConfig((current) => ({ ...current, [key]: value }));
   const start = async () => {
-    if (!selected.length || starting || headerConfig.error) return;
+    if (!selected.length || !configValid || starting || headerConfig.error) return;
     if (account && new Set(selectedModels.map((m) => m.provider)).size > 1) {
       setError(
         localize(
@@ -487,6 +523,7 @@ function App() {
       setHeaderText('');
       setHeaderPresetId('');
       setJob(j);
+      if (!j.demo && j.bank.builtAt !== boot?.bank?.builtAt) void checkBank();
       setHistory((h) => [j, ...h.filter((x) => x.id !== j.id)]);
       setExpanded(j.results[0]?.id || null);
     } catch (e) {
@@ -506,10 +543,7 @@ function App() {
   };
   const download = async (id: string) => {
     try {
-      const r = await fetch(apiUrl(`api/jobs/${id}/export`), {
-        headers: token() ? { Authorization: `Bearer ${token()}` } : {},
-      });
-      if (!r.ok) throw new Error('Export failed');
+      const r = await request(`api/jobs/${id}/export`);
       const blob = await r.blob();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -669,63 +703,65 @@ function App() {
             onDelete={deleteJob}
           />
         ) : section === 'about' ? (
-          <About t={t} />
+          <About t={t} boot={boot} />
         ) : (
           <>
-            <div className="intro">
-              <p>
-                {localize(
-                  t,
-                  '选择模型，用同一组挑战比较响应指纹。',
-                  '選擇模型，用同一組挑戰比較回應指紋。',
-                  'Select models to compare their fingerprints with shared challenges.',
-                )}
-              </p>
+            {boot && !boot.demo && (
               <div className="bank-tools">
-                {boot?.bank ? (
+                {boot.bank ? (
                   <span title={boot.bank.builtAt}>
-                    {localize(t, '参考库', '參考庫', 'Reference bank')} ·{' '}
-                    {boot.bank.modelCount ?? '—'} {localize(t, '个模型', '個模型', 'models')}
+                    {localize(t, '参考库', '參考庫', 'Reference bank')}
+                    {boot.bank.modelCount != null &&
+                      ` · ${boot.bank.modelCount} ${localize(t, '个模型', '個模型', 'models')}`}
+                    {/^\d{4}-\d\d-\d\d/.test(boot.bank.builtAt) &&
+                      ` · ${boot.bank.builtAt.slice(0, 10)}`}
                   </span>
                 ) : (
                   <span>
-                    {boot?.bankStatus.state === 'cached'
+                    {boot.bankStatus.state === 'cached'
                       ? localize(t, '参考库已缓存', '參考庫已快取', 'Reference data cached')
                       : localize(t, '参考库未加载', '參考庫尚未載入', 'Reference data not loaded')}
                   </span>
                 )}
-                {boot && !boot.demo && (
+                <button
+                  className="ghost-button bank-download"
+                  type="button"
+                  onClick={() => void checkBank('check')}
+                  disabled={checkingBank || starting}
+                >
+                  {checkingBank ? (
+                    <CircleNotch size={14} className="spin" />
+                  ) : (
+                    <ArrowClockwise size={14} />
+                  )}
+                  {boot.localBank
+                    ? checkingBank
+                      ? localize(t, '正在读取…', '正在讀取…', 'Loading…')
+                      : localize(t, '重新读取参考库', '重新讀取參考庫', 'Reload reference data')
+                    : checkingBank
+                      ? localize(t, '正在检查…', '正在檢查…', 'Checking…')
+                      : localize(t, '检查更新', '檢查更新', 'Check for updates')}
+                </button>
+                {!boot.localBank && boot.bankStatus.state !== 'missing' && (
                   <button
-                    className="ghost-button bank-download"
+                    className="icon icon-button"
                     type="button"
-                    onClick={() => void checkBank(true)}
+                    title={downloadLabel}
+                    aria-label={downloadLabel}
+                    onClick={() => void checkBank('download')}
                     disabled={checkingBank || starting}
                   >
-                    {checkingBank ? (
-                      <CircleNotch size={14} className="spin" />
-                    ) : (
-                      <ArrowClockwise size={14} />
-                    )}
-                    {boot.localBank
-                      ? checkingBank
-                        ? localize(t, '正在读取…', '正在讀取…', 'Loading…')
-                        : localize(t, '重新读取参考库', '重新讀取參考庫', 'Reload reference data')
-                      : checkingBank
-                        ? localize(t, '正在检查…', '正在檢查…', 'Checking…')
-                        : localize(t, '检查更新', '檢查更新', 'Check for updates')}
+                    <DownloadSimple size={16} />
                   </button>
                 )}
-                {!checkingBank && boot?.bankUpdate?.state === 'updated' && (
+                {checkedBank && (
                   <span role="status">
-                    {localize(t, '参考库已更新', '參考庫已更新', 'Reference data updated')}
+                    {boot.bankUpdate.state === 'current'
+                      ? localize(t, '已是最新', '已是最新', 'Up to date')
+                      : localize(t, '已更新', '已更新', 'Updated')}
                   </span>
                 )}
-                {!checkingBank && boot?.bankUpdate?.state === 'current' && (
-                  <span role="status">
-                    {localize(t, '参考库已是最新', '參考庫已是最新', 'Reference data is current')}
-                  </span>
-                )}
-                {!checkingBank && boot?.bankUpdate?.state === 'failed' && (
+                {!checkingBank && boot.bankUpdate?.state === 'failed' && (
                   <span className="bank-error" role="status" title={boot.bankUpdate.error}>
                     {localize(
                       t,
@@ -741,34 +777,6 @@ function App() {
                     )}
                   </span>
                 )}
-                {boot?.bankError && (
-                  <span className="bank-error" role="alert">
-                    {boot.bankError}
-                  </span>
-                )}
-              </div>
-            </div>
-            {boot && !boot.demo && !boot.localBank && (
-              <p className="source-note">
-                {localize(
-                  t,
-                  '默认参考源：lm.ikale.io，备用 cdn.jsdmirror.com。打开插件后会自动检查更新，发现新版本会后台更新；来源站点会看到 IP，不接收凭证、提示词或模型回答。',
-                  '預設參考來源：lm.ikale.io，備用 cdn.jsdmirror.com。打開插件後會自動檢查更新，發現新版本會在背景更新；來源網站會看到 IP，不接收憑證、提示詞或模型回答。',
-                  'Default reference sources: lm.ikale.io, with cdn.jsdmirror.com as fallback. The plugin checks for updates when opened and updates the cache when a new snapshot is available; these hosts see your IP, but receive no credentials, prompts or replies.',
-                )}
-              </p>
-            )}
-            {boot?.demo && (
-              <div className="notice demo">
-                <Lightning size={15} />
-                <span>
-                  {localize(
-                    t,
-                    '示例数据，可直接试用检测流程。',
-                    '示例資料，可直接試用檢測流程。',
-                    'Demo data. Try the detection workflow.',
-                  )}
-                </span>
               </div>
             )}
             <div className="workspace-grid">
@@ -780,8 +788,10 @@ function App() {
                       <span className="section-count">{models.length}</span>
                     </h2>
                   </div>
-                  <span className="selection-count">
-                    {selected.length} {t.selected}
+                  <span className="selection-count" aria-live="polite">
+                    {t.locale === 'en'
+                      ? `${selected.length} ${t.selected}`
+                      : `${t.selected} ${selected.length}`}
                   </span>
                   <button
                     className="text ghost-button"
@@ -815,18 +825,19 @@ function App() {
                   {filtered.length ? (
                     filtered.map((m) => (
                       <label
-                        className={`row model model-row ${selected.includes(m.id) ? 'selected' : ''}`}
+                        className={`row model model-row ${selectedIds.has(m.id) ? 'selected' : ''}`}
                         key={m.id}
                       >
                         <input
                           type="checkbox"
                           aria-label={`${m.name} · ${m.id}`}
-                          checked={selected.includes(m.id)}
+                          checked={selectedIds.has(m.id)}
+                          disabled={selected.length >= 24 && !selectedIds.has(m.id)}
                           onChange={() => toggle(m.id)}
                         />
                         <span className="who model-name">
                           <strong className="name">{m.name}</strong>
-                          <small className="sub">{m.id}</small>
+                          {m.id !== m.name && <small className="sub">{m.id}</small>}
                         </span>
                         <span className="model-endpoint">
                           {m.nativeEndpoints?.[0]?.replace('/v1/', '') || 'chat'}
@@ -838,7 +849,9 @@ function App() {
                       <List size={26} />
                       <p>
                         {boot
-                          ? t.noModels
+                          ? models.length
+                            ? localize(t, '没有匹配的模型', '沒有符合的模型', 'No matching models')
+                            : t.noModels
                           : localize(
                               t,
                               '正在加载模型与参考库…',
@@ -890,12 +903,12 @@ function App() {
                       label={t.protocol}
                       value={config.api}
                       options={[
-                        { value: 'auto', label: 'Auto' },
+                        { value: 'auto', label: localize(t, '自动', '自動', 'Auto') },
                         { value: 'chat_completions', label: 'chat_completions' },
                         { value: 'responses', label: 'responses' },
                         { value: 'messages', label: 'messages' },
                       ]}
-                      onChange={(value) => setField('api', value)}
+                      onChange={(value) => setField('api', value as RunRequest['api'])}
                     />
                   </label>
                   <label>
@@ -904,7 +917,7 @@ function App() {
                       label={t.effort}
                       value={effort}
                       options={[
-                        { value: '', label: 'Default' },
+                        { value: '', label: localize(t, '默认', '預設', 'Default') },
                         ...effortChoices.map((value) => ({ value, label: value })),
                       ]}
                       onChange={(value) => setField('effort', value)}
@@ -913,15 +926,14 @@ function App() {
                 </div>
                 <div className="switch-row">
                   <div>
-                    <strong>{localize(t, '完整样本', '完整樣本', 'Complete samples')}</strong>
-                    <small>
+                    <strong>
                       {localize(
                         t,
-                        '仅接受完整的 3 条采样',
-                        '僅接受完整的 3 條取樣',
+                        '要求 3 条样本均完整',
+                        '要求 3 條樣本均完整',
                         'Require all three samples',
                       )}
-                    </small>
+                    </strong>
                   </div>
                   <button
                     className={`lib-switch switch ${config.strict ? 'on' : ''}`}
@@ -964,43 +976,12 @@ function App() {
                         }}
                       />
                     </label>
-                    <p className="muted-line">
-                      {headerPreset && `${headerPreset.name} ${headerPreset.version} · `}
-                      {localize(
-                        t,
-                        '选择预设会替换下方内容，填入后仍可编辑。预设只设置客户端标识，不改变 API 协议。',
-                        '選擇預設會取代下方內容，填入後仍可編輯。預設只設定用戶端識別，不變更 API 協定。',
-                        'Selecting a preset replaces the text below; you can then edit it. Presets set client identity, not the API protocol.',
-                      )}
-                    </p>
-                    {headerPreset?.scope === 'openai' && (
+                    {headerPreset && (
                       <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自 OpenCode 的 OpenAI 连接；User-Agent 使用产品与版本前缀。',
-                          '此預設來自 OpenCode 的 OpenAI 連線；User-Agent 使用產品與版本前綴。',
-                          'This preset is from OpenCode’s OpenAI integration; its User-Agent uses the product/version prefix.',
-                        )}
-                      </p>
-                    )}
-                    {headerPreset?.scope === 'openrouter' && (
-                      <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自该客户端的 OpenRouter 连接。',
-                          '此預設來自該用戶端的 OpenRouter 連線。',
-                          'This preset comes from the client’s OpenRouter integration.',
-                        )}
-                      </p>
-                    )}
-                    {headerPreset?.scope === 'cline' && (
-                      <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自 Cline 自营 API 连接，不是其直连 OpenRouter 的默认请求头。',
-                          '此預設來自 Cline 自營 API 連線，不是其直連 OpenRouter 的預設標頭。',
-                          'This preset is from Cline’s first-party API, not its direct OpenRouter connection.',
-                        )}
+                        v{headerPreset.version}
+                        {headerPreset.scope === 'openai' && ' · OpenAI'}
+                        {headerPreset.scope === 'openrouter' && ' · OpenRouter'}
+                        {headerPreset.scope === 'cline' && ' · Cline API'}
                       </p>
                     )}
                     <label htmlFor="request-headers">
@@ -1024,21 +1005,14 @@ function App() {
                     <p className="muted-line" id="request-headers-help">
                       {localize(
                         t,
-                        '每行一个 Name: value，仅用于本批采样。请求头的值不写入历史或导出；认证与路由沿用 Magpie 配置。',
-                        '每行一個 Name: value，僅用於本批取樣。標頭值不寫入歷史或匯出；驗證與路由沿用 Magpie 設定。',
-                        'One Name: value per line, for this batch only. Values are not saved in history or exports; Magpie manages authentication and routing.',
-                      )}
-                    </p>
-                    <p className="muted-line">
-                      {localize(
-                        t,
-                        '普通 API 供应商通常会转发 User-Agent；其他头名需加入该供应商的 passHeaders 列表。订阅账号可能使用固定请求头。',
-                        '一般 API 供應商通常會轉送 User-Agent；其他標頭名稱需加入該供應商的 passHeaders 清單。訂閱帳號可能使用固定標頭。',
-                        'API providers normally forward User-Agent. Add other header names to the provider’s passHeaders list. Subscription accounts may use fixed headers.',
+                        '仅本批使用，历史和导出只保留头名。',
+                        '僅本批使用，歷史和匯出只保留標頭名稱。',
+                        'This batch only. History and exports keep names only.',
                       )}
                       {!headerConfig.error && Object.keys(headerConfig.headers).length > 0 && (
                         <code className="header-forwarding-names">
-                          passHeaders: {Object.keys(headerConfig.headers).join(', ')}
+                          {localize(t, '供应商', '提供者', 'Provider')} passHeaders:{' '}
+                          {Object.keys(headerConfig.headers).join(', ')}
                         </code>
                       )}
                     </p>
@@ -1053,12 +1027,14 @@ function App() {
                         label={t.tier}
                         value={config.serviceTier}
                         options={[
-                          { value: 'default', label: 'Default' },
+                          { value: 'default', label: localize(t, '默认', '預設', 'Default') },
                           { value: 'flex', label: 'Flex' },
                           { value: 'fast', label: 'Fast' },
                           { value: 'ultrafast', label: 'Ultra-fast' },
                         ]}
-                        onChange={(value) => setField('serviceTier', value)}
+                        onChange={(value) =>
+                          setField('serviceTier', value as RunRequest['serviceTier'])
+                        }
                       />
                     </label>
                     <div className="three-col">
@@ -1112,10 +1088,9 @@ function App() {
                   <div>
                     <span>{t.estimated}</span>
                     <strong>{estimate}</strong>
-                    <small>3 × {selected.length || 0}</small>
                   </div>
                   <button
-                    className="text primary primary-button"
+                    className="primary-button"
                     disabled={
                       !selected.length ||
                       !configValid ||
@@ -1165,14 +1140,19 @@ function JobView({
 }) {
   const [showExport, setShowExport] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [manualCopy, setManualCopy] = useState(false);
   const exportArea = useRef<HTMLTextAreaElement>(null);
   const total = job.results.length || job.config.targets.length;
   const done = job.results.filter((r) => r.state === 'completed').length;
   const finishedSamples = job.results
     .flatMap((r) => r.samples)
     .filter((s) => !['queued', 'waiting', 'streaming'].includes(s.state)).length;
-  const json = JSON.stringify({ schema: 'magpie-fingerprint/v1', ...job }, null, 2);
+  const json = useMemo(
+    () => (showExport ? JSON.stringify({ schema: 'magpie-fingerprint/v1', ...job }, null, 2) : ''),
+    [showExport, job],
+  );
   const copy = async () => {
+    setManualCopy(false);
     try {
       if (!navigator.clipboard) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(json);
@@ -1180,7 +1160,12 @@ function JobView({
     } catch {
       exportArea.current?.focus();
       exportArea.current?.select();
-      setCopied(document.execCommand('copy'));
+      let success = false;
+      try {
+        success = document.execCommand('copy');
+      } catch {}
+      setCopied(success);
+      setManualCopy(!success);
     }
   };
   return (
@@ -1200,7 +1185,14 @@ function JobView({
               {t.cancel}
             </button>
           ) : (
-            <button className="ghost-button" onClick={() => setShowExport(true)}>
+            <button
+              className="ghost-button"
+              onClick={() => {
+                setCopied(false);
+                setManualCopy(false);
+                setShowExport(true);
+              }}
+            >
               <DownloadSimple size={16} />
               {t.export}
             </button>
@@ -1222,18 +1214,27 @@ function JobView({
         </span>
         <span>
           {job.demo && <b className="demo-chip">{t.demo}</b>}
-          {new Date(job.createdAt).toLocaleString()}
+          {new Date(job.createdAt).toLocaleString(t.locale)}
         </span>
       </div>
-      <div className="run-context">
-        <span title={job.bank.builtAt}>
-          {localize(t, '参考库', '參考庫', 'Reference')}: {job.bank.builtAt.slice(0, 19)}
-        </span>
-        <span>SDK {job.bank.sdk}</span>
-        <span>
-          {job.config.effort || 'default'} · {job.config.serviceTier}
-        </span>
-      </div>
+      {!job.demo && (
+        <div className="run-context">
+          <span title={job.bank.builtAt}>
+            {localize(t, '参考库', '參考庫', 'Reference')} {job.bank.builtAt.slice(0, 19)}
+          </span>
+          <span>SDK {job.bank.sdk}</span>
+          {job.config.effort && (
+            <span>
+              {t.effort} · {job.config.effort}
+            </span>
+          )}
+          {job.config.serviceTier !== 'default' && (
+            <span>
+              {t.tier} · {job.config.serviceTier}
+            </span>
+          )}
+        </div>
+      )}
       {job.error && (
         <div className="notice error" role="alert">
           {job.error}
@@ -1289,7 +1290,7 @@ function JobView({
           </div>
           <textarea ref={exportArea} aria-label="JSON" autoFocus readOnly value={json} />
           <div>
-            <button className="text primary primary-button" onClick={copy}>
+            <button className="primary-button" onClick={copy}>
               <Clipboard size={16} />{' '}
               {copied
                 ? localize(t, '已复制', '已複製', 'Copied')
@@ -1301,14 +1302,16 @@ function JobView({
                 {localize(t, '下载文件', '下載檔案', 'Download file')}
               </button>
             )}
-            <small>
-              {localize(
-                t,
-                '也可选中文本后手动复制保存。',
-                '也可選取文字後手動複製儲存。',
-                'You can also select and copy the text manually.',
-              )}
-            </small>
+            {manualCopy && (
+              <small role="status">
+                {localize(
+                  t,
+                  '已选中，请手动复制。',
+                  '已選取，請手動複製。',
+                  'Text selected. Copy it manually.',
+                )}
+              </small>
+            )}
           </div>
         </div>
       )}
@@ -1328,6 +1331,7 @@ function ResultRow({
   expanded: boolean;
   toggle: () => void;
 }) {
+  const [showSamples, setShowSamples] = useState(false);
   const analysis = r.analysis;
   const candidates = analysis?.results || [];
   const decision = analysis?.decision;
@@ -1357,10 +1361,9 @@ function ResultRow({
         </span>
         <span className="result-label">
           {analysis?.prediction_name || (decision ? stateLabel(t, decision) : '—')}
-          <small>{demo ? t.demo : decision ? stateLabel(t, decision) : ''}</small>
-        </span>
-        <span className="evidence-caveat">
-          {localize(t, '证据，不是证明', '證據，不是證明', 'Evidence, not proof')}
+          {analysis?.prediction_name && decision && !demo && (
+            <small>{stateLabel(t, decision)}</small>
+          )}
         </span>
         <CaretDown size={17} className={expanded ? 'rotate' : ''} />
       </button>
@@ -1379,46 +1382,36 @@ function ResultRow({
                   )}
             </span>
           </div>
-          {candidates.length ? (
-            candidates.slice(0, 5).map((c, i) => (
-              <div className="candidate" key={i}>
-                <span>{i + 1}</span>
-                <div>
-                  <div className="candidate-label">
-                    <strong>{c.display_name || c.model || 'Unknown'}</strong>
-                    <em>
-                      {c.probability == null
-                        ? c.score.toFixed(3)
-                        : `${(c.probability * 100).toFixed(1)}%`}
-                    </em>
-                  </div>
-                  <div className="bar">
-                    <i
-                      style={{
-                        width: `${c.probability == null ? Math.max(6, 100 - i * 18) : Math.max(1, Math.min(100, c.probability * 100))}%`,
-                      }}
-                    />
+          {candidates.length
+            ? candidates.slice(0, 5).map((c, i) => (
+                <div className="candidate" key={i}>
+                  <span>{i + 1}</span>
+                  <div>
+                    <div className="candidate-label">
+                      <strong>{c.display_name || c.model || 'Unknown'}</strong>
+                      <em>
+                        {c.probability == null
+                          ? c.score.toFixed(3)
+                          : `${(c.probability * 100).toFixed(1)}%`}
+                      </em>
+                    </div>
+                    <div className="bar">
+                      <i
+                        style={{
+                          width: `${c.probability == null ? Math.max(6, 100 - i * 18) : Math.max(1, Math.min(100, c.probability * 100))}%`,
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))
-          ) : (
-            <div className="muted-line">
-              {r.error ||
-                (decision === 'partial'
-                  ? 'Partial result'
-                  : decision === 'unscorable'
-                    ? 'Unscorable'
-                    : decision === 'not_model'
-                      ? 'Not a model reply'
-                      : localize(
-                          t,
-                          '暂未产生可评分候选。',
-                          '暫未產生可評分候選。',
-                          'No scored candidates yet.',
-                        ))}
-            </div>
-          )}
+              ))
+            : !r.error && (
+                <div className="muted-line">
+                  {decision
+                    ? stateLabel(t, decision)
+                    : localize(t, '暂无可评分候选', '暫無可評分候選', 'No scored candidates yet')}
+                </div>
+              )}
           {analysis && (
             <p className="evidence-note">
               {localize(
@@ -1454,9 +1447,14 @@ function ResultRow({
               </div>
             ))}
           </div>
-          <details>
+          <details
+            open={showSamples}
+            onToggle={(event) => setShowSamples(event.currentTarget.open)}
+          >
             <summary>{t.details}</summary>
-            <pre>{JSON.stringify({ samples: r.samples, provenance: r.provenance }, null, 2)}</pre>
+            {showSamples && (
+              <pre>{JSON.stringify({ samples: r.samples, provenance: r.provenance }, null, 2)}</pre>
+            )}
           </details>
         </div>
       )}
@@ -1480,16 +1478,6 @@ function History({
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
     <div className="history-page">
-      <div className="history-tools">
-        <p>
-          {localize(
-            t,
-            `本地保存了 ${history.length} 次检测`,
-            `本機儲存了 ${history.length} 次檢測`,
-            `${history.length} runs saved locally`,
-          )}
-        </p>
-      </div>
       <div className="list history-list">
         {history.length ? (
           history.map((j) => (
@@ -1510,7 +1498,7 @@ function History({
                       {j.config.targets.length > 1 ? ` +${j.config.targets.length - 1}` : ''}
                     </strong>
                     <small>
-                      {new Date(j.createdAt).toLocaleString()} · {j.config.targets.length}{' '}
+                      {new Date(j.createdAt).toLocaleString(t.locale)} · {j.config.targets.length}{' '}
                       {localize(t, '个模型', '個模型', 'models')} · {j.id.slice(0, 8)}
                     </small>
                   </span>
@@ -1559,7 +1547,7 @@ function History({
   );
 }
 
-function About({ t }: { t: Text }) {
+function About({ t, boot }: { t: Text; boot: Bootstrap | null }) {
   const [copied, setCopied] = useState('');
   const [copyFailed, setCopyFailed] = useState('');
   const links = [
@@ -1609,10 +1597,30 @@ function About({ t }: { t: Text }) {
   return (
     <div className="about-page">
       <header className="about-heading">
-        <h2>Fingerprint</h2>
-        <p>
-          {localize(t, '模型响应指纹检测', '模型回應指紋檢測', 'Model response fingerprinting')}
-        </p>
+        <h2>Fingerprint {boot?.version}</h2>
+        {boot && !boot.demo && !boot.localBank && (
+          <p>
+            {boot.autoCheckBank
+              ? localize(
+                  t,
+                  '打开页面时自动检查参考库，之后每 24 小时检查一次。',
+                  '開啟頁面時自動檢查參考庫，之後每 24 小時檢查一次。',
+                  'The page checks for reference updates on open and every 24 hours.',
+                )
+              : localize(
+                  t,
+                  '仅在手动更新或检测前需要刷新时联网。',
+                  '僅在手動更新或檢測前需要重新整理時連線。',
+                  'Reference updates run on request or before a detection when needed.',
+                )}{' '}
+            {localize(
+              t,
+              '默认来源 lm.ikale.io 和 cdn.jsdmirror.com 可见 IP，不接收凭证、提示词或回答。',
+              '預設來源 lm.ikale.io 和 cdn.jsdmirror.com 可見 IP，不接收憑證、提示詞或回答。',
+              'The default sources, lm.ikale.io and cdn.jsdmirror.com, see your IP address and receive no credentials, prompts or replies.',
+            )}
+          </p>
+        )}
       </header>
       <ul className="about-links">
         {links.map((link, index) => (

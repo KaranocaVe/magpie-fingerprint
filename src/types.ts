@@ -79,8 +79,8 @@ export interface Bootstrap {
   bankStatus: { state: 'missing' | 'cached' | 'ready' };
   bankUpdate: BankUpdate;
   localBank: boolean;
+  autoCheckBank: boolean;
   gateway: { url: string; reachable: boolean; error?: string };
-  bankError?: string;
 }
 export type BankCheckResponse = Pick<Bootstrap, 'bank' | 'bankStatus' | 'bankUpdate'> & {
   checkAgainInMs: number | null;

@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { boundedText } from './http';
 
@@ -61,13 +62,14 @@ export async function probeReferenceSource(source: string) {
 
 export type RemoteBank = Awaited<ReturnType<typeof probeReferenceSource>>;
 
-export async function verifyBankDownload(path: string, remote: RemoteBank, builtAt: string) {
-  const { length, version } = await readBankManifest(path);
-  if (version !== remote.version || builtAt !== remote.builtAt)
+export async function verifyBankDownload(path: string, builtAt: string, remote?: RemoteBank) {
+  const manifest = await readBankManifest(path);
+  const { length, version } = manifest;
+  if (!version || (remote && (version !== remote.version || builtAt !== remote.builtAt)))
     throw new Error('Reference data changed during download. Check again to retry.');
-  const bytes = await Bun.file(path)
-    .slice(4 + length)
-    .arrayBuffer();
-  const digest = new Bun.CryptoHasher('sha256').update(new Uint8Array(bytes)).digest('hex');
+  const hash = new Bun.CryptoHasher('sha256');
+  for await (const chunk of createReadStream(path, { start: 4 + length })) hash.update(chunk);
+  const digest = hash.digest('hex');
   if (digest !== version.toLowerCase()) throw new Error('Reference data checksum mismatch');
+  return manifest;
 }

@@ -12,6 +12,42 @@ type AppMenuProps = {
   disabled?: boolean;
 };
 
+const GAP = 4;
+const EDGE = 8;
+const TALLEST = 280;
+
+/**
+ * Places an open list against its trigger, in the window's coordinates. The
+ * list lives at the end of <body>, so no card that clips its overflow (the
+ * panels round their corners that way) cuts it, and it draws above the cards
+ * beside it. It opens below the trigger, or above when there is more room
+ * there, aligns its left edge with the trigger's, or its right edge when the
+ * window ends first, and scrolls inside itself when neither side has room.
+ */
+function place(trigger: HTMLElement, list: HTMLElement) {
+  const r = trigger.getBoundingClientRect();
+  const width = document.documentElement.clientWidth;
+  const height = document.documentElement.clientHeight;
+  list.style.fontSize = getComputedStyle(trigger).fontSize;
+  list.style.minWidth = `${Math.min(Math.round(r.width), Math.max(0, width - EDGE * 2))}px`;
+  list.style.maxWidth = `${Math.max(0, width - EDGE * 2)}px`;
+  list.style.maxHeight = `${TALLEST}px`;
+  // measured at the window's left edge, where nothing narrows it
+  list.style.left = '0px';
+  list.style.top = '0px';
+  const w = list.offsetWidth;
+  const h = list.offsetHeight;
+  const below = height - r.bottom - GAP - EDGE;
+  const above = r.top - GAP - EDGE;
+  const up = h > below && above > below;
+  const tall = Math.max(0, Math.min(h, up ? above : below));
+  list.style.maxHeight = `${tall}px`;
+  const left = r.left + w > width - EDGE ? r.right - w : r.left;
+  list.style.left = `${Math.round(Math.max(EDGE, Math.min(left, width - EDGE - w)))}px`;
+  list.style.top = `${Math.round(up ? r.top - GAP - tall : r.bottom + GAP)}px`;
+  list.dataset.side = up ? 'top' : 'bottom';
+}
+
 /** A Magpie-style listbox trigger, with native keyboard semantics. */
 export function AppMenu({ label, value, options, onChange, disabled = false }: AppMenuProps) {
   const id = useId();
@@ -21,12 +57,6 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
   const list = useRef<HTMLDivElement>(null);
   const keyboardNavigation = useRef(true);
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  } | null>(null);
   const selected = Math.max(
     0,
     options.findIndex((option) => option.value === value),
@@ -34,44 +64,29 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
   const [active, setActive] = useState(selected);
 
   useEffect(() => setActive(selected), [selected]);
+  const labels = options.map((option) => option.label).join('\n');
   useLayoutEffect(() => {
-    if (!open) return;
-    const place = () => {
-      if (!button.current || !list.current) return;
-      const rect = button.current.getBoundingClientRect();
-      const margin = 8;
-      const gap = 4;
-      const width = Math.min(
-        Math.max(rect.width, 170),
-        Math.max(0, window.innerWidth - margin * 2),
-      );
-      const below = Math.max(0, window.innerHeight - rect.bottom - gap - margin);
-      const above = Math.max(0, rect.top - gap - margin);
-      const desired = Math.min(280, list.current.scrollHeight + 2);
-      const upward = below < desired && above > below;
-      const maxHeight = Math.min(280, upward ? above : below);
-      const height = Math.min(desired, maxHeight);
-      setPosition({
-        top: upward ? rect.top - gap - height : rect.bottom + gap,
-        left: Math.max(margin, Math.min(rect.left, window.innerWidth - margin - width)),
-        width,
-        maxHeight,
-      });
-    };
-    place();
-    window.addEventListener('resize', place);
-    const onScroll = (event: Event) => {
-      if (event.target !== list.current) place();
-    };
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      window.removeEventListener('resize', place);
-      window.removeEventListener('scroll', onScroll, true);
-    };
-  }, [open, options.length]);
+    if (open && button.current && list.current) place(button.current, list.current);
+  }, [open, labels]);
   useEffect(() => {
-    if (open) list.current?.focus();
+    // the list sits in the window's coordinates: focusing it scrolls nothing
+    if (open) list.current?.focus({ preventScroll: true });
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const follow = (event: Event) => {
+      if (event.target instanceof Node && list.current?.contains(event.target)) return;
+      if (button.current && list.current) place(button.current, list.current);
+    };
+    addEventListener('resize', follow);
+    document.addEventListener('scroll', follow, true);
+    return () => {
+      removeEventListener('resize', follow);
+      document.removeEventListener('scroll', follow, true);
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open || !list.current || !keyboardNavigation.current) return;
     const option = list.current.querySelector<HTMLElement>(`[id="${listId}-option-${active}"]`);
@@ -102,7 +117,7 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
     setActive(next);
     onChange(option.value);
     setOpen(false);
-    button.current?.focus();
+    button.current?.focus({ preventScroll: true });
   };
 
   const move = (delta: number) => {
@@ -115,7 +130,7 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
     if (event.key === 'Escape') {
       event.preventDefault();
       setOpen(false);
-      button.current?.focus();
+      button.current?.focus({ preventScroll: true });
       return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
@@ -123,7 +138,6 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
       move(1);
     } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
       event.preventDefault();
-      if (!open) setOpen(true);
       move(-1);
     } else if (event.key === 'Home') {
       event.preventDefault();
@@ -186,7 +200,6 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
             aria-label={label}
             aria-activedescendant={`${listId}-option-${active}`}
             tabIndex={0}
-            style={position ? { ...position, visibility: 'visible' } : { visibility: 'hidden' }}
             onKeyDown={onListKeyDown}
             onBlur={(event) => {
               if (

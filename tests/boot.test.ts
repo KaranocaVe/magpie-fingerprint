@@ -6,14 +6,15 @@ const source = await readFile(new URL('../page/boot.js', import.meta.url), 'utf8
 const pageHtml = await readFile(new URL('../page/index.html', import.meta.url), 'utf8');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
+const defaultPort = manifest.magpie.page.service.port;
 function startBoot(
   lang?: string,
   remote = false,
-  port = 4388,
+  port = defaultPort,
   desktopHost = '',
   clipboard?: { writeText: (value: string) => Promise<void> },
   overrides: {
-    ready?: Promise<{ dark?: boolean; lang?: string } | undefined>;
+    ready?: Promise<{ dark?: boolean; lang?: string; wall?: boolean } | undefined>;
     options?: Promise<{ port?: number }>;
     service?: string;
     staticMetaPresent?: boolean;
@@ -25,8 +26,8 @@ function startBoot(
     fallback: { hidden: true },
     'service-url': { value: '', focus: () => {}, select: () => {} },
     'copy-service-url': { textContent: '', onclick: async () => {} },
-    'static-help': { textContent: '' },
-    'static-port-note': { textContent: '' },
+    'static-service-link': new URL(pageHtml.match(/id="static-service-link"\s+href="([^"]+)"/)![1]),
+    'static-fallback': { hidden: false },
   };
   const startupCalls: string[] = [];
   const staticRefresh = { remove: () => startupCalls.push('remove') };
@@ -89,7 +90,7 @@ function startBoot(
 async function boot(
   lang?: string,
   remote = false,
-  port = 4388,
+  port = defaultPort,
   desktopHost = '',
   clipboard?: { writeText: (value: string) => Promise<void> },
 ) {
@@ -113,7 +114,9 @@ test('boot defaults to English and follows host languages before navigation', as
     expect(result.document.documentElement.lang).toBe(htmlLang!);
     expect(result.elements.status.textContent).toContain(status!);
     expect(result.destination?.searchParams.get('provider')).toBe('vendor');
-    expect(result.destination?.searchParams.get('uiOrigin')).toBe('http://127.0.0.1:4388');
+    expect(result.destination?.searchParams.get('uiOrigin')).toBe(
+      `http://127.0.0.1:${defaultPort}`,
+    );
     expect(result.destination?.searchParams.get('lang')).toBe(lang || null);
   }
 });
@@ -124,8 +127,19 @@ test('static launch address matches the manifest default and explains custom por
   const compactHtml = pageHtml.replace(/\s+/g, ' ');
   expect(compactHtml).toContain(`content="6;url=${expected}"`);
   expect(compactHtml).toContain(`href="${expected}"`);
-  expect(compactHtml).toContain(`default port, ${port}`);
-  expect(compactHtml).toContain(`replace ${port} with it`);
+  expect(compactHtml).toContain('custom port');
+  expect(manifest.magpie.options.port).toBe(port);
+});
+
+test('desktop launch without a saved port uses the static link and passes through wallpaper', async () => {
+  const result = startBoot('en', false, defaultPort, 'wails.localhost', undefined, {
+    options: Promise.resolve({}),
+    ready: Promise.resolve({ wall: true }),
+  });
+  await result.run;
+  expect(result.destination?.port).toBe(String(defaultPort));
+  expect(result.destination?.searchParams.get('wall')).toBe('1');
+  expect(result.elements['static-fallback'].hidden).toBe(true);
 });
 
 test('boot stops then removes the static refresh before waiting for the bridge handshake', async () => {
@@ -199,7 +213,7 @@ test('boot localizes remote-service guidance and invalid-port errors', async () 
   const remote = await boot('zh-TW', true);
   expect(remote.destination).toBeUndefined();
   expect(remote.elements.status.textContent).toContain('遠端外掛');
-  const invalid = await boot('de', false, -1);
+  const invalid = await boot('de', false, -1, 'wails.localhost');
   expect(invalid.destination).toBeUndefined();
   expect(invalid.elements.status.textContent).toContain('Ungültiger Port');
 });

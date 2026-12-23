@@ -1,6 +1,6 @@
 {
   "name": "magpie-fingerprint",
-  "version": "0.2.7",
+  "version": "0.2.9",
   "description": "Check for suspected model substitution with numeric response fingerprints in Magpie, powered by lm-detector.",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,7 @@
     "build": "bun scripts/build.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "check": "bun run typecheck && bun run test && bun run build",
+    "check": "bun run typecheck && bun run build && bun run test",
     "format": "prettier --write src web scripts tests page *.json *.ts *.md",
     "rebuild": "bun scripts/rebuild.ts",
     "prepack": "bun run build"
@@ -59,7 +59,8 @@
       }
     ],
     "options": {
-      "port": 4388
+      "port": 4388,
+      "autoCheckBank": true
     },
     "permissions": []
   },

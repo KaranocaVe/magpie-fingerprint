@@ -23,9 +23,8 @@ only the document policy; the API bearer token and Host/Origin checks still appl
 
 On Windows, a TCP port can be in an excluded range. Check
 `netsh interface ipv4 show excludedportrange protocol=tcp` and the Magpie
-plugin host log if the service cannot bind. `EADDRINUSE` means another process
-already owns the port; `EACCES` or `EPERM` can indicate that Windows reserved
-or excluded it. Configure the plugin's `port` option to an available port.
+plugin host log if the service cannot bind. Bun can report a Windows exclusion
+as `EADDRINUSE`, `EACCES` or `EPERM`. Check for another listener too. Configure the plugin's `port` option to an available port.
 If the launcher remains on "Connecting" after its handshake, the page shows
 the local service address and a copy action after four seconds. Magpie's
 plugin iframe currently has no popup or top-level navigation permission, so
@@ -48,7 +47,12 @@ with its MIT notice. Magpie supplies live theme tokens and language through
 `hello` and `theme` messages. The interface uses the upstream base control
 styles and a small selection of Magpie's list, group and segmented-control CSS.
 It adds no sidebar or duplicate application header inside the plugin frame.
-Standalone mode keeps its own theme and language controls.
+The launcher forwards the wallpaper setting so the initial frame can render
+transparently. Standalone mode keeps its own theme and language controls.
+
+When a restarted service refuses the page's token, the page reloads once.
+A query parameter guards against reload loops even when sandbox storage is
+unavailable. A successful request allows recovery from a later restart.
 
 The iframe remains isolated: the bridge exchanges messages with its parent;
 it does not access the parent DOM or load private host scripts. The pinned
@@ -172,21 +176,25 @@ The detector reports model-family evidence, not identity authentication.
 
 ## Options and persistence
 
-Plugin options accept `port`, `gateway`, `apiKey`, `dataDir`, and `bankSource`.
+Plugin options accept `port`, `gateway`, `apiKey`, `dataDir`, `bankSource` and `autoCheckBank`.
 Keep the API key in the service environment when possible. `MAGPIE_FINGERPRINT_DATA_DIR`
 overrides persistence; `MAGPIE_FINGERPRINT_BANK_SOURCE` can point to a local bank
 directory for fully offline scoring. Each batch retains its loaded detector instance.
 
-When the page opens, it requests `POST /api/bank/check`. The service compares
-the cached detector SHA-256 with `bundle.json` and downloads the new snapshot
-when they differ. The service checks the downloaded detector against the
-manifest hash before replacing the cache and skips snapshots older than the
-active one. While the page stays open, it repeats this check every 24 hours.
-A manual check uses `POST /api/bank/check?force=1`. The check is
-single-flight and throttled to once per 24 hours per service process, with a
-15-minute retry after a failure. The service loads a usable cached snapshot
-before checking remotely and keeps it active if the update fails. A valid `POST /api/jobs` also loads
-data when the service has not loaded a snapshot yet.
+The standalone package enables `autoCheckBank` by default. The community
+package leaves it off. When enabled, the open page calls `POST /api/bank/check`
+on startup and schedules the next check from the service response. Without
+background checks, the page only requests remote reference data on a manual
+check or a run. `POST /api/bank/check?force=1` checks immediately.
+The download button beside it calls `POST /api/bank/download` to replace an
+existing snapshot even when its version is unchanged.
+
+A valid run checks for missing or stale data before sampling. A successful
+check stays fresh for 24 hours, including across service restarts. The service
+compares the detector hash in `bundle.json` with the loaded version, verifies
+a new snapshot before replacing the cache and rejects older snapshots.
+Concurrent checks share one download. A failed check keeps the loaded detector
+available and defers the next background check for 15 minutes.
 
 The default sources are `https://lm.ikale.io/data/` and, as fallback,
 `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`. Checks request only each
