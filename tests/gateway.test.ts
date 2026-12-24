@@ -53,6 +53,61 @@ test('catalog reads cached local and remote subscription accounts without leakin
   }
 });
 
+test('catalog qualifies bare model IDs using owned_by without duplicating prefixed models', async () => {
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === '/v1/models') {
+        return Response.json({
+          data: [
+            // Bare-only model (Magpie "Bare model IDs only" mode)
+            {
+              id: 'gpt-6.3-astra',
+              owned_by: 'sublane',
+              display_name: 'GPT-6.3 Astra',
+              native_endpoints: ['/v1/responses'],
+              supported_reasoning_levels: ['low', 'high'],
+              modalities: { output: [] },
+            },
+            // Duplicate bare entry alongside an already-qualified model
+            { id: 'vendor/model-a', owned_by: 'vendor', display_name: 'Model A' },
+            { id: 'model-a', owned_by: 'vendor', display_name: 'Model A (bare)' },
+            // Invalid / excluded rows
+            { id: 'orphan-bare-model' },
+            { id: 'group-bare', owned_by: 'group' },
+            { id: 'group/fast', owned_by: 'sublane' },
+            { id: 'gpt-image-1', owned_by: 'sublane', modalities: { output: ['image'] } },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    },
+  });
+  try {
+    const { models } = await new Gateway(`http://127.0.0.1:${server.port}`).catalog();
+    expect(models).toEqual([
+      {
+        id: 'sublane/gpt-6.3-astra',
+        name: 'GPT-6.3 Astra',
+        provider: 'sublane',
+        efforts: ['low', 'high'],
+        nativeEndpoints: ['/v1/responses'],
+      },
+      {
+        id: 'vendor/model-a',
+        name: 'Model A',
+        provider: 'vendor',
+        efforts: [],
+        nativeEndpoints: [],
+      },
+    ]);
+  } finally {
+    server.stop(true);
+  }
+});
+
 // fetch refuses a header value that isn't ASCII (StockRabbit's 北冥,
 // plugins#615): such a name goes percent-encoded, an ASCII one as it is
 test('X-Magpie-Account carries a name that is not ASCII percent-encoded', async () => {

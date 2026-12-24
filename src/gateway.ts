@@ -63,34 +63,54 @@ export class Gateway {
     const data = JSON.parse(await boundedText(res, 4 * 1024 * 1024)) as {
       data?: Record<string, any>[];
     };
-    const models = (data.data || [])
-      .filter((m) => {
-        if (typeof m.id !== 'string' || !m.id.includes('/') || m.id.startsWith('group/'))
-          return false;
-        if (/^(embedding|image|audio)(_|$)/.test(m.type || '')) return false;
-        if (Array.isArray(m.modalities?.output) && !m.modalities.output.includes('text'))
-          return false;
-        const native = Array.isArray(m.native_endpoints) ? m.native_endpoints : [];
-        return (
-          !native.length ||
-          !native.every(
-            (endpoint: unknown) =>
-              typeof endpoint === 'string' && /\/(images|embeddings|audio)\b/.test(endpoint),
-          )
-        );
-      })
-      .map((m) => ({
-        id: m.id,
-        name: String(m.display_name || m.name || m.id),
-        provider: m.id.split('/')[0],
+    const raw = Array.isArray(data.data) ? data.data : [];
+    const qualifiedIds = new Set(
+      raw
+        .map((m) => m?.id)
+        .filter((id): id is string => typeof id === 'string' && id.includes('/')),
+    );
+    const seen = new Set<string>();
+    const models: Model[] = [];
+    for (const m of raw) {
+      if (typeof m?.id !== 'string' || !m.id || m.id.startsWith('group/')) continue;
+      let id = m.id;
+      if (!id.includes('/')) {
+        const owner = typeof m.owned_by === 'string' ? m.owned_by.trim() : '';
+        if (!owner || owner.includes('/') || owner === 'group') continue;
+        id = `${owner}/${id}`;
+        if (qualifiedIds.has(id)) continue;
+      }
+      if (seen.has(id)) continue;
+      if (/^(embedding|image|audio)(_|$)/.test(m.type || '')) continue;
+      if (
+        Array.isArray(m.modalities?.output) &&
+        m.modalities.output.length > 0 &&
+        !m.modalities.output.includes('text')
+      )
+        continue;
+      const native = Array.isArray(m.native_endpoints) ? m.native_endpoints : [];
+      if (
+        native.length &&
+        native.every(
+          (endpoint: unknown) =>
+            typeof endpoint === 'string' && /\/(images|embeddings|audio)\b/.test(endpoint),
+        )
+      )
+        continue;
+      seen.add(id);
+      models.push({
+        id,
+        name: String(m.display_name || m.name || id),
+        provider: id.split('/')[0],
         efforts: (Array.isArray(m.reasoning_levels)
           ? m.reasoning_levels
-          : (m.supported_reasoning_levels || []).map((v: any) => v.effort)
+          : (m.supported_reasoning_levels || []).map((v: any) =>
+              typeof v === 'string' ? v : v?.effort,
+            )
         ).filter((v: unknown) => typeof v === 'string'),
-        nativeEndpoints: Array.isArray(m.native_endpoints)
-          ? m.native_endpoints.filter((v: unknown) => typeof v === 'string')
-          : [],
-      }));
+        nativeEndpoints: native.filter((v: unknown) => typeof v === 'string'),
+      });
+    }
     // kept=1 reads Magpie's cached report; opening this page must never probe
     // upstream accounts just to populate a selector.
     const accounts: Account[] = [];
