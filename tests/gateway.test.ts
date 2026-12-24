@@ -53,32 +53,43 @@ test('catalog reads cached local and remote subscription accounts without leakin
   }
 });
 
-test('catalog qualifies bare model IDs using owned_by without duplicating prefixed models', async () => {
+test('requests the full provider catalog when Magpie lists bare IDs only', async () => {
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === '/v1/models') {
+        if (req.headers.get('X-Magpie-Drawers') !== '1') {
+          return Response.json({
+            data: [
+              { id: 'gpt-6.3-astra', owned_by: 'sublane' },
+              { id: 'maker/model-a', owned_by: 'vendor' },
+              { id: 'fast', owned_by: 'sublane' },
+            ],
+          });
+        }
         return Response.json({
           data: [
-            // Bare-only model (Magpie "Bare model IDs only" mode)
             {
-              id: 'gpt-6.3-astra',
+              id: 'sublane/gpt-6.3-astra',
               owned_by: 'sublane',
               display_name: 'GPT-6.3 Astra',
               native_endpoints: ['/v1/responses'],
               supported_reasoning_levels: ['low', 'high'],
               modalities: { output: [] },
             },
-            // Duplicate bare entry alongside an already-qualified model
-            { id: 'vendor/model-a', owned_by: 'vendor', display_name: 'Model A' },
-            { id: 'model-a', owned_by: 'vendor', display_name: 'Model A (bare)' },
-            // Invalid / excluded rows
-            { id: 'orphan-bare-model' },
-            { id: 'group-bare', owned_by: 'group' },
+            { id: 'vendor/gpt-6.3-astra', owned_by: 'vendor' },
+            {
+              id: 'vendor/maker/model-a',
+              owned_by: 'vendor',
+              display_name: 'Model A',
+              supported_reasoning_levels: [{ effort: 'medium' }],
+            },
+            { id: 'vendor/maker/model-a', owned_by: 'vendor' },
             { id: 'group/fast', owned_by: 'sublane' },
-            { id: 'gpt-image-1', owned_by: 'sublane', modalities: { output: ['image'] } },
+            { id: 'sublane/gpt-image-1', owned_by: 'sublane', kind: 'image' },
+            { id: 'sublane/image-only', modalities: { output: ['image'] } },
           ],
         });
       }
@@ -96,10 +107,17 @@ test('catalog qualifies bare model IDs using owned_by without duplicating prefix
         nativeEndpoints: ['/v1/responses'],
       },
       {
-        id: 'vendor/model-a',
-        name: 'Model A',
+        id: 'vendor/gpt-6.3-astra',
+        name: 'vendor/gpt-6.3-astra',
         provider: 'vendor',
         efforts: [],
+        nativeEndpoints: [],
+      },
+      {
+        id: 'vendor/maker/model-a',
+        name: 'Model A',
+        provider: 'vendor',
+        efforts: ['medium'],
         nativeEndpoints: [],
       },
     ]);
@@ -145,22 +163,29 @@ test('X-Magpie-Model and X-Magpie-Provider decode raw UTF-8 wire bytes without f
   expect(decodeHeaderValue('vendor/model%20raw')).toBe('vendor/model%20raw');
   expect(decodeHeaderValue('\xff')).toBe('\xff');
 
-  const model = 'vendor/model-标准版';
+  const upstreamModel = 'maker/model-标准版';
+  const model = `vendor/${upstreamModel}`;
   const wireModel = Buffer.from(model, 'utf8').toString('latin1');
   const dir = await mkdtemp(join(tmpdir(), 'fingerprint-utf8-header-'));
+  const requested: string[] = [];
+  const sample = Array.from({ length: 400 }, (_, i) => (i % 355) + 1).join(', ');
   const gateway = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === '/v1/models')
+      if (url.pathname === '/v1/models') {
+        const id = req.headers.get('X-Magpie-Drawers') === '1' ? model : upstreamModel;
         return Response.json({
-          data: [{ id: model, native_endpoints: ['/v1/chat/completions'] }],
+          data: [{ id, owned_by: 'vendor', native_endpoints: ['/v1/chat/completions'] }],
         });
+      }
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
+        const body = (await req.json()) as { model?: string };
+        if (body.model !== undefined) requested.push(body.model);
         const chunk = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
         return new Response(
-          chunk({ choices: [{ delta: { content: '1, 2, 3' } }] }) +
+          chunk({ choices: [{ delta: { content: sample } }] }) +
             chunk({ choices: [{ delta: {}, finish_reason: 'stop' }] }) +
             'data: [DONE]\n\n',
           {
@@ -229,6 +254,8 @@ test('X-Magpie-Model and X-Magpie-Provider decode raw UTF-8 wire bytes without f
       if (!['queued', 'running'].includes(job.state)) break;
       await Bun.sleep(10);
     }
+    expect(requested).toEqual([model, model, model]);
+    expect(job.results[0].state).toBe('completed');
     expect(job.results[0].provenance).toHaveLength(3);
     for (const item of job.results[0].provenance) {
       expect(item.provider).toBe('vendor');

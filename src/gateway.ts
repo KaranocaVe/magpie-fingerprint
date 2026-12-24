@@ -52,7 +52,9 @@ export class Gateway {
   }
   async catalog(): Promise<{ models: Model[]; accounts: Account[] }> {
     const res = await fetch(`${this.url}/v1/models`, {
-      headers: this.headers(),
+      // Magpie's peer catalog keeps provider-qualified IDs even in Bare IDs Only mode.
+      // It also includes image models, which we filter below.
+      headers: this.headers({ 'X-Magpie-Drawers': '1' }),
       signal: AbortSignal.timeout(5000),
       redirect: 'error',
     });
@@ -64,23 +66,14 @@ export class Gateway {
       data?: Record<string, any>[];
     };
     const raw = Array.isArray(data.data) ? data.data : [];
-    const qualifiedIds = new Set(
-      raw
-        .map((m) => m?.id)
-        .filter((id): id is string => typeof id === 'string' && id.includes('/')),
-    );
     const seen = new Set<string>();
     const models: Model[] = [];
     for (const m of raw) {
-      if (typeof m?.id !== 'string' || !m.id || m.id.startsWith('group/')) continue;
-      let id = m.id;
-      if (!id.includes('/')) {
-        const owner = typeof m.owned_by === 'string' ? m.owned_by.trim() : '';
-        if (!owner || owner.includes('/') || owner === 'group') continue;
-        id = `${owner}/${id}`;
-        if (qualifiedIds.has(id)) continue;
-      }
-      if (seen.has(id)) continue;
+      const id = m?.id;
+      if (typeof id !== 'string' || id.startsWith('group/') || seen.has(id)) continue;
+      const separator = id.indexOf('/');
+      if (separator < 1 || separator === id.length - 1) continue;
+      if (m.kind === 'image') continue;
       if (/^(embedding|image|audio)(_|$)/.test(m.type || '')) continue;
       if (
         Array.isArray(m.modalities?.output) &&
@@ -101,12 +94,12 @@ export class Gateway {
       models.push({
         id,
         name: String(m.display_name || m.name || id),
-        provider: id.split('/')[0],
+        provider: id.slice(0, separator),
         efforts: (Array.isArray(m.reasoning_levels)
           ? m.reasoning_levels
-          : (m.supported_reasoning_levels || []).map((v: any) =>
-              typeof v === 'string' ? v : v?.effort,
-            )
+          : Array.isArray(m.supported_reasoning_levels)
+            ? m.supported_reasoning_levels.map((v) => (typeof v === 'string' ? v : v?.effort))
+            : []
         ).filter((v: unknown) => typeof v === 'string'),
         nativeEndpoints: native.filter((v: unknown) => typeof v === 'string'),
       });
